@@ -1,0 +1,89 @@
+name: 사이트 갱신
+# 원본(benz-ck.github.io)이 바뀌면 1시간 안에 이 사이트도 같은 가격·프로모션·차종 자료로 다시 만든다.
+# 개인 정보는 .sync/me.json, 사진은 .sync/files/images/ — 고쳐서 올리면(push) 바로 다시 만든다.
+on:
+  schedule:
+    - cron: "11 * * * *"     # 매시 11분 — 원본이 바뀌었을 때만 실제로 다시 만든다
+    - cron: "37 3 * * 1"     # 매주 월요일 — 저장소가 60일 조용하면 깃허브가 예약을 끄는 것을 막는다
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  MASTER_REPO: https://github.com/benz-ck/benz-ck.github.io.git
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      go: ${{ steps.chk.outputs.go }}
+      key: ${{ steps.chk.outputs.key }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: sha
+        run: echo "m=$(git ls-remote "$MASTER_REPO" refs/heads/main | cut -f1)" >> "$GITHUB_OUTPUT"
+      - id: done
+        uses: actions/cache/restore@v6
+        with:
+          path: .done
+          key: done-${{ steps.sha.outputs.m }}-${{ hashFiles('.sync/**') }}
+          lookup-only: true
+      - id: chk
+        run: |
+          echo "key=done-${{ steps.sha.outputs.m }}-${{ hashFiles('.sync/**') }}" >> "$GITHUB_OUTPUT"
+          if [ "${{ steps.done.outputs.cache-hit }}" = "true" ] && [ "${{ github.event_name }}" = "schedule" ]; then
+            echo "go=no" >> "$GITHUB_OUTPUT"; echo "원본·정보 모두 그대로 — 건너뜀"
+          else
+            echo "go=yes" >> "$GITHUB_OUTPUT"
+          fi
+      - if: steps.chk.outputs.go == 'yes'
+        run: |
+          git clone --depth 1 "$MASTER_REPO" _master
+          git -C _master log -1 --format='원본 %h · %cd · %s'
+      - if: steps.chk.outputs.go == 'yes'
+        run: python3 .sync/build.py --master _master --me .sync/me.json --files .sync/files --out _site
+      - if: steps.chk.outputs.go == 'yes'
+        uses: actions/upload-pages-artifact@v5
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    if: needs.build.outputs.go == 'yes'
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.dep.outputs.page_url }}
+    steps:
+      - id: dep
+        uses: actions/deploy-pages@v5
+      - run: mkdir -p .done && date -u > .done/ok
+      - uses: actions/cache/save@v6
+        with:
+          path: .done
+          key: ${{ needs.build.outputs.key }}
+
+  keepalive:
+    if: github.event_name == 'schedule' && github.event.schedule == '37 3 * * 1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 40 * 86400 )) ]; then
+            date -u +%F > .keepalive
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add .keepalive && git commit -m "keepalive" && git push
+          fi
